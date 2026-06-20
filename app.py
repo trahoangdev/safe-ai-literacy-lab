@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import random
 import sqlite3
 import uuid
@@ -1010,7 +1011,11 @@ def render_results() -> None:
 def render_admin() -> None:
     header("Quản trị")
     passcode = st.text_input("Mật khẩu quản trị", type="password")
-    expected = st.secrets.get("ADMIN_PASSCODE", "safeai-admin") if hasattr(st, "secrets") else "safeai-admin"
+    expected = os.environ.get("ADMIN_PASSCODE", "safeai-admin")
+    try:
+        expected = st.secrets.get("ADMIN_PASSCODE", expected)
+    except Exception:
+        pass
     if passcode != expected:
         st.warning("Nhập mật khẩu quản trị để xem/xuất dữ liệu. Mật khẩu local mặc định: safeai-admin")
         return
