@@ -1,0 +1,7 @@
+__pycache__/
+.streamlit/secrets.toml
+data/*.db
+data/*.db-*
+data/responses_backup.csv
+analysis/figures/*.png
+analysis/figures/*.pdf
