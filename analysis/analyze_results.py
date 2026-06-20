@@ -23,15 +23,23 @@ CATEGORY_LABELS = {
 }
 
 
+def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def load_responses() -> pd.DataFrame:
     if not DB_PATH.exists():
         raise SystemExit(f"No database found at {DB_PATH}")
     with sqlite3.connect(DB_PATH) as conn:
+        ensure_column(conn, "participants", "is_test", "INTEGER DEFAULT 0")
         return pd.read_sql_query(
             """
             SELECT
                 r.participant_id,
                 r.group_assignment,
+                COALESCE(p.is_test, 0) AS is_test,
                 p.role,
                 p.ai_familiarity,
                 p.main_use,
@@ -57,6 +65,7 @@ def load_responses() -> pd.DataFrame:
 def complete_participants(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
+    df = df[df["is_test"].fillna(0).astype(int) == 0].copy()
     phase_counts = df.groupby("participant_id")["phase"].nunique()
     complete_ids = phase_counts[phase_counts == 2].index
     return df[df["participant_id"].isin(complete_ids)].copy()
@@ -115,7 +124,9 @@ def save_overconfidence_plot(df: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
-    df = complete_participants(load_responses())
+    raw = load_responses()
+    test_ids = raw.loc[raw["is_test"].fillna(0).astype(int) == 1, "participant_id"].nunique()
+    df = complete_participants(raw)
     if df.empty:
         raise SystemExit("No complete pre/post responses found yet.")
 
@@ -132,6 +143,7 @@ def main() -> None:
         {
             "metric": [
                 "n_complete",
+                "n_test_excluded",
                 "pre_mean",
                 "post_mean",
                 "gain_mean",
@@ -141,6 +153,7 @@ def main() -> None:
             ],
             "value": [
                 len(scores),
+                test_ids,
                 scores["pre"].mean(),
                 scores["post"].mean(),
                 scores["gain"].mean(),

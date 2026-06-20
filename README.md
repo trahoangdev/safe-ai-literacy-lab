@@ -32,6 +32,21 @@ streamlit run app.py
 6. Results and thank-you page
 7. Admin export at `?admin=1`
 
+## Deploy Checklist
+
+Before sharing the public Streamlit URL:
+
+1. Set `ADMIN_PASSCODE` in Streamlit Cloud secrets.
+2. Open `/?admin=1` and confirm the passcode unlocks admin export.
+3. Use `/?test=1` for internal test submissions. Test participants are marked with `is_test=1`.
+4. Export CSVs regularly during collection. Streamlit Community Cloud plus SQLite is useful for a hackathon pilot, but it is not durable production storage.
+
+The admin page exports:
+
+- `safeai_responses.csv`
+- `safeai_participants.csv`
+- `safeai_events.csv`
+
 ## Data
 
 Runtime data is stored in:
@@ -53,6 +68,8 @@ After collecting responses:
 python analysis/analyze_results.py
 ```
 
+The analysis script excludes participants marked with `is_test=1`.
+
 The script writes:
 
 - `analysis/summary_tables.csv`
@@ -69,4 +86,3 @@ Use cautious language:
 Avoid:
 
 > This proves Vietnamese users can safely oversee AI systems.
-

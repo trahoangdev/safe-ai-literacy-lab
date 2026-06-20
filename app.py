@@ -39,6 +39,7 @@ CATEGORY_TAGS = {
     "HIGH": "HỆ TRỌNG",
 }
 CONFIDENCE_LABELS = ["Thấp", "Trung bình", "Cao"]
+ADMIN_PASSCODE_NAME = "ADMIN_PASSCODE"
 
 
 st.set_page_config(
@@ -73,6 +74,12 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.execute(
@@ -86,10 +93,12 @@ def init_db() -> None:
                 main_use TEXT,
                 role TEXT,
                 age_confirmed INTEGER,
-                consented INTEGER
+                consented INTEGER,
+                is_test INTEGER DEFAULT 0
             )
             """
         )
+        ensure_column(conn, "participants", "is_test", "INTEGER DEFAULT 0")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS responses (
@@ -142,16 +151,17 @@ def save_participant(profile: dict) -> None:
             """
             INSERT INTO participants (
                 participant_id, created_at, completed_at, group_assignment,
-                ai_familiarity, main_use, role, age_confirmed, consented
+                ai_familiarity, main_use, role, age_confirmed, consented, is_test
             )
-            VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(participant_id) DO UPDATE SET
                 group_assignment = excluded.group_assignment,
                 ai_familiarity = excluded.ai_familiarity,
                 main_use = excluded.main_use,
                 role = excluded.role,
                 age_confirmed = excluded.age_confirmed,
-                consented = excluded.consented
+                consented = excluded.consented,
+                is_test = excluded.is_test
             """,
             (
                 st.session_state.participant_id,
@@ -162,17 +172,26 @@ def save_participant(profile: dict) -> None:
                 profile["role"],
                 int(profile["age_confirmed"]),
                 int(profile["consented"]),
+                int(profile["is_test"]),
             ),
         )
 
 
-def mark_completed() -> None:
+def mark_completed() -> bool:
     with connect() as conn:
-        conn.execute(
-            "UPDATE participants SET completed_at = ? WHERE participant_id = ?",
+        result = conn.execute(
+            "UPDATE participants SET completed_at = ? WHERE participant_id = ? AND completed_at IS NULL",
             (now_iso(), st.session_state.participant_id),
         )
-    log_event("completed")
+        row = conn.execute(
+            "SELECT completed_at FROM participants WHERE participant_id = ?",
+            (st.session_state.participant_id,),
+        ).fetchone()
+    is_completed = bool(row and row[0])
+    if result.rowcount:
+        log_event("completed")
+        st.session_state.completion_logged = True
+    return is_completed
 
 
 def stable_shuffle(options: list[dict], participant_id: str, phase: str, item_id: str) -> list[dict]:
@@ -244,6 +263,7 @@ def responses_dataframe() -> pd.DataFrame:
             SELECT
                 r.participant_id,
                 r.group_assignment,
+                p.is_test,
                 p.role,
                 p.ai_familiarity,
                 p.main_use,
@@ -273,6 +293,24 @@ def participants_dataframe() -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM participants ORDER BY created_at", conn)
 
 
+def events_dataframe() -> pd.DataFrame:
+    with connect() as conn:
+        return pd.read_sql_query(
+            """
+            SELECT
+                e.event_id,
+                e.participant_id,
+                p.is_test,
+                e.event_type,
+                e.timestamp
+            FROM events e
+            LEFT JOIN participants p ON p.participant_id = e.participant_id
+            ORDER BY e.timestamp
+            """,
+            conn,
+        )
+
+
 def participant_scores(participant_id: str) -> pd.DataFrame:
     df = responses_dataframe()
     return df[df["participant_id"] == participant_id].copy()
@@ -290,6 +328,15 @@ def completion_counts() -> tuple[int, int]:
     if participants.empty:
         return 0, 0
     return len(participants), int(participants["completed_at"].notna().sum())
+
+
+def configured_admin_passcode() -> str | None:
+    expected = os.environ.get(ADMIN_PASSCODE_NAME)
+    try:
+        expected = st.secrets.get(ADMIN_PASSCODE_NAME, expected)
+    except Exception:
+        pass
+    return expected
 
 
 def inject_css() -> None:
@@ -804,6 +851,10 @@ def ensure_session_defaults() -> None:
         st.session_state.step = "welcome"
     if "group_assignment" not in st.session_state:
         st.session_state.group_assignment = "intervention"
+    if "is_test" not in st.session_state:
+        st.session_state.is_test = st.query_params.get("test") in {"1", "true", "yes"}
+    if "completion_logged" not in st.session_state:
+        st.session_state.completion_logged = False
 
 
 def start_participant() -> None:
@@ -811,11 +862,15 @@ def start_participant() -> None:
     st.session_state.created_at = now_iso()
     st.session_state.step = "profile"
     st.session_state.group_assignment = "intervention"
+    st.session_state.is_test = st.query_params.get("test") in {"1", "true", "yes"}
+    st.session_state.completion_logged = False
     log_event("participant_started")
 
 
 def render_welcome() -> None:
     header("Đồng ý")
+    if st.session_state.is_test:
+        st.info("Lượt này đang được đánh dấu là kiểm thử nội bộ và sẽ có is_test=1 trong export.")
     st.markdown(
         """
         <div class="lab-panel">
@@ -861,6 +916,7 @@ def render_profile() -> None:
                 "role": role,
                 "age_confirmed": True,
                 "consented": True,
+                "is_test": st.session_state.is_test,
             }
         )
         log_event("profile_done")
@@ -868,11 +924,24 @@ def render_profile() -> None:
         st.rerun()
 
 
+def quiz_answered_count(phase: str, phase_items: list[dict]) -> int:
+    answered = 0
+    for item in phase_items:
+        if (
+            st.session_state.get(f"{phase}_{item['item_id']}_answer") is not None
+            and st.session_state.get(f"{phase}_{item['item_id']}_confidence") is not None
+        ):
+            answered += 1
+    return answered
+
+
 def render_quiz(phase: str) -> None:
     label = "Khảo sát trước" if phase == "pre" else "Khảo sát sau"
     header(label)
     phase_items = items_for_phase(phase)
     st.progress(0.33 if phase == "pre" else 0.83)
+    answered = quiz_answered_count(phase, phase_items)
+    st.caption(f"Đã trả lời {answered}/{len(phase_items)} câu. Cần chọn cả phương án và mức độ tự tin cho từng câu.")
     if phase == "pre":
         st.markdown(
             '<div class="lab-notice">Không có đáp án đúng được hiển thị ở phần khảo sát trước. Hãy chọn phương án bạn thấy an toàn nhất.</div>',
@@ -965,12 +1034,12 @@ def render_module() -> None:
 
 
 def render_results() -> None:
-    header("Kết quả")
     df = participant_scores(st.session_state.participant_id)
     pre_correct, pre_total = phase_score(df, "pre")
     post_correct, post_total = phase_score(df, "post")
     if post_total:
         mark_completed()
+    header("Kết quả")
 
     st.markdown(
         f"""
@@ -1010,42 +1079,64 @@ def render_results() -> None:
 
 def render_admin() -> None:
     header("Quản trị")
+    expected = configured_admin_passcode()
+    if not expected:
+        st.error("ADMIN_PASSCODE chưa được cấu hình. Hãy đặt secret này trong Streamlit Cloud trước khi dùng trang quản trị.")
+        return
+
     passcode = st.text_input("Mật khẩu quản trị", type="password")
-    expected = os.environ.get("ADMIN_PASSCODE", "safeai-admin")
-    try:
-        expected = st.secrets.get("ADMIN_PASSCODE", expected)
-    except Exception:
-        pass
     if passcode != expected:
-        st.warning("Nhập mật khẩu quản trị để xem/xuất dữ liệu. Mật khẩu local mặc định: safeai-admin")
+        st.warning("Nhập mật khẩu quản trị để xem/xuất dữ liệu.")
         return
 
     participants = participants_dataframe()
     responses = export_backup_csv()
+    events = events_dataframe()
     started, completed = completion_counts()
-    c1, c2, c3 = st.columns(3)
+    test_count = int(participants["is_test"].fillna(0).astype(int).sum()) if not participants.empty else 0
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Đã bắt đầu", started)
     c2.metric("Đã hoàn thành", completed)
     c3.metric("Câu trả lời", len(responses))
+    c4.metric("Lượt test", test_count)
+
+    st.download_button(
+        "Tải participants.csv",
+        participants.to_csv(index=False, encoding="utf-8-sig"),
+        file_name="safeai_participants.csv",
+        mime="text/csv",
+        disabled=participants.empty,
+    )
+    st.download_button(
+        "Tải events.csv",
+        events.to_csv(index=False, encoding="utf-8-sig"),
+        file_name="safeai_events.csv",
+        mime="text/csv",
+        disabled=events.empty,
+    )
 
     if not responses.empty:
         scores = (
-            responses.groupby(["participant_id", "phase"])["is_correct"]
+            responses[responses["is_test"].fillna(0).astype(int) == 0]
+            .groupby(["participant_id", "phase"])["is_correct"]
             .mean()
             .unstack()
         )
-        if "pre" in scores and "post" in scores:
+        if not scores.empty and "pre" in scores and "post" in scores:
             st.metric("Mức tăng trung bình", f"{(scores['post'] - scores['pre']).mean():.2f}")
         st.download_button(
-            "Tải CSV câu trả lời",
+            "Tải responses.csv",
             responses.to_csv(index=False, encoding="utf-8-sig"),
             file_name="safeai_responses.csv",
             mime="text/csv",
         )
-        st.dataframe(responses, use_container_width=True)
+        st.dataframe(responses, width="stretch")
 
     st.subheader("Người tham gia")
-    st.dataframe(participants, use_container_width=True)
+    st.dataframe(participants, width="stretch")
+
+    st.subheader("Sự kiện")
+    st.dataframe(events, width="stretch")
 
 
 def main() -> None:
