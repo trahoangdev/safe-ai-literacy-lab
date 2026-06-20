@@ -15,7 +15,7 @@ The app measures whether a short Vietnamese micro-module improves users' ability
 ## Run Locally
 
 ```powershell
-cd "C:\CODE PROJECT 13\global_south_ai_safety_hackathon\safe-ai-literacy-lab"
+cd "safe-ai-literacy-lab"
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
